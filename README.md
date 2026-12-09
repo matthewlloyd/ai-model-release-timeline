@@ -60,7 +60,9 @@ python3 -m unittest -v
 
 ## Publish with GitHub Pages
 
-The included `.github/workflows/pages.yml` workflow tests the generator, refreshes the public Polymarket data every six hours, and deploys the resulting standalone page to GitHub Pages. It can also be run manually from the repository's **Actions** tab. A failed refresh does not replace the last successful deployment.
+The included `.github/workflows/pages.yml` workflow tests the generator, refreshes the public Polymarket data every six hours, and deploys the dashboard to GitHub Pages. It can also be run manually from the repository's **Actions** tab. A failed refresh does not replace the last successful deployment.
+
+The published page contains the latest forecast in its HTML. The workflow uses `--html --history-dir _site/history` to write the earlier forecasts beside `_site/index.html`, and the date controls load them as requested. Running `--html` without `--history-dir` still gives you a single file for offline use.
 
 To publish it:
 
@@ -70,7 +72,7 @@ To publish it:
 
 No API keys or repository secrets are required. The workflow derives the normal GitHub Pages URL automatically. If you later configure a custom domain, add a repository Actions variable named `SITE_URL` containing its full public URL so canonical and sharing metadata use that domain.
 
-The workflow persists `data/discovery-state.json` after successful refreshes. This preserves market lifecycle history between GitHub's temporary runners and ensures the public repository continues to receive activity. Generated HTML is deployed as an artifact and is not committed to the source branch.
+The workflow persists `data/discovery-state.json` after successful refreshes. This preserves market lifecycle history between GitHub's temporary runners and ensures the public repository continues to receive activity. The generated dashboard and its historical forecasts are deployed as an artifact.
 
 ## Copyright and reuse
 

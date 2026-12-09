@@ -2018,8 +2018,10 @@ def render_html(
     history: Sequence[HistorySnapshot] = (),
     site_url: str | None = None,
     source_url: str | None = None,
+    *,
+    history_dir: Path | None = None,
 ) -> str:
-    """Render a complete, dependency-free HTML document."""
+    """Render the dashboard, optionally writing history to a sibling directory."""
 
     def esc(value: Any) -> str:
         return html.escape(str(value), quote=True)
@@ -2051,16 +2053,27 @@ def render_html(
     if source_url:
         source_link = f' <a href="{esc(source_url)}">Source and reuse terms</a>.'
     if len(history) > 1:
-        payload = [
-            {
-                "date": snapshot.date.isoformat(),
+        if history_dir is not None:
+            history_dir.mkdir(parents=True, exist_ok=True)
+        payload = []
+        for snapshot in (history if history_dir is None else history[:-1]):
+            date = snapshot.date.isoformat()
+            entry = {
+                "date": date,
                 "summary_html": render_summary_card(
                     snapshot.items, axis_range=axis_range, roster=roster, as_of=snapshot.date, today=current_as_of
                 ),
                 "cards_html": render_timeline_cards(snapshot.items, as_of=snapshot.date),
             }
-            for snapshot in history
-        ]
+            if history_dir is not None:
+                content = json.dumps(entry, separators=(",", ":")).encode("utf-8")
+                fingerprint = hashlib.sha256(content).hexdigest()[:16]
+                filename = f"{date}-{fingerprint}.json"
+                (history_dir / filename).write_bytes(content)
+                entry = {"date": date, "src": f"./{urllib.parse.quote(history_dir.name)}/{filename}"}
+            payload.append(entry)
+        if history_dir is not None:
+            payload.append({"date": current_as_of.isoformat()})
         encoded_payload = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
         last_index = len(payload) - 1
         history_controls = f"""    <section class="history-controls" aria-label="Historical forecast controls">
@@ -2075,6 +2088,7 @@ def render_html(
       </div>
       <label for="history-slider">Forecast date</label>
       <input id="history-slider" type="range" min="0" max="{last_index}" value="{last_index}" step="1" aria-valuetext="{esc(pretty_date(history[-1].date))}">
+      <span id="history-status" role="status"></span>
     </section>"""
         history_data = f'<script type="application/json" id="history-data">{encoded_payload}</script>'
         generated_source = "daily Polymarket price history and live quotes"
@@ -2109,6 +2123,7 @@ def render_html(
     .history-controls button:disabled {{ cursor: default; opacity: .45; }}
     .history-controls label {{ display: block; margin-bottom: 3px; color: var(--muted); font-size: .76rem; }}
     .history-controls input[type="range"] {{ width: 100%; accent-color: var(--link); }}
+    #history-status {{ color: var(--muted); font-size: .82rem; }}
     .summary-card {{ margin: 0 0 38px 46px; padding: 22px 24px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); box-shadow: 0 5px 20px rgb(16 24 40 / 7%); }}
     .summary-card h2 {{ margin: 0; }}
     .summary-heading {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; }}
@@ -2334,7 +2349,16 @@ def render_html(
         const latest = document.getElementById("history-latest");
         const play = document.getElementById("history-play");
         const dateLabel = document.getElementById("history-date");
+        const status = document.getElementById("history-status");
         const timeline = document.querySelector(".timeline");
+        const lastIndex = snapshots.length - 1;
+        const latestSnapshot = snapshots[lastIndex];
+        if (!latestSnapshot.summary_html) {{
+          latestSnapshot.summary_html = summary.innerHTML;
+          latestSnapshot.cards_html = timeline.innerHTML;
+        }}
+        let displayedIndex = lastIndex;
+        let historyRequest = 0;
         let timer = null;
 
         function displayDate(value) {{
@@ -2343,27 +2367,67 @@ def render_html(
           }});
         }}
 
-        function renderHistory(index) {{
-          const snapshot = snapshots[index];
+        function setHistoryControls(index) {{
+          slider.value = index;
+          slider.setAttribute("aria-valuetext", displayDate(snapshots[index].date));
+          previous.disabled = index === 0;
+          next.disabled = index === lastIndex;
+          latest.disabled = index === lastIndex;
+        }}
+
+        async function renderHistory(index) {{
+          const request = ++historyRequest;
+          setHistoryControls(index);
+          let snapshot = snapshots[index];
+          status.textContent = "";
+          if (snapshot.src) {{
+            status.textContent = `Loading forecast for ${{displayDate(snapshot.date)}}…`;
+            try {{
+              const response = await fetch(snapshot.src);
+              if (!response.ok) throw new Error(`Forecast request failed (${{response.status}})`);
+              const loaded = await response.json();
+              if (loaded.date !== snapshot.date || typeof loaded.summary_html !== "string"
+                  || typeof loaded.cards_html !== "string") {{
+                throw new Error("Invalid forecast snapshot");
+              }}
+              snapshots[index] = snapshot = loaded;
+            }} catch {{
+              if (request === historyRequest) {{
+                stopPlayback();
+                setHistoryControls(displayedIndex);
+                status.textContent = "Couldn’t load that forecast. Try again or reload the page.";
+              }}
+              return false;
+            }}
+          }}
+          if (request !== historyRequest) return false;
+          status.textContent = "";
           summary.innerHTML = snapshot.summary_html;
           timeline.innerHTML = snapshot.cards_html;
-          slider.value = index;
+          displayedIndex = index;
           const label = displayDate(snapshot.date);
           dateLabel.textContent = label;
-          slider.setAttribute("aria-valuetext", label);
-          previous.disabled = index === 0;
-          next.disabled = index === snapshots.length - 1;
-          latest.disabled = index === snapshots.length - 1;
           applyOverviewFilter(overviewFilter);
           initializeOverviewScroll();
           hide();
+          return true;
         }}
 
         function stopPlayback() {{
-          if (timer !== null) window.clearInterval(timer);
+          if (timer !== null) window.clearTimeout(timer);
           timer = null;
           play.textContent = "Play";
           play.setAttribute("aria-label", "Play forecast history");
+        }}
+
+        function schedulePlayback(index) {{
+          const step = window.setTimeout(async () => {{
+            const displayed = await renderHistory(index);
+            if (timer !== step) return;
+            if (displayed && index < lastIndex) schedulePlayback(index + 1);
+            else stopPlayback();
+          }}, 470);
+          timer = step;
         }}
 
         slider.addEventListener("input", () => {{ stopPlayback(); renderHistory(Number(slider.value)); }});
@@ -2372,14 +2436,10 @@ def render_html(
         latest.addEventListener("click", () => {{ stopPlayback(); renderHistory(snapshots.length - 1); }});
         play.addEventListener("click", () => {{
           if (timer !== null) {{ stopPlayback(); return; }}
-          if (Number(slider.value) === snapshots.length - 1) renderHistory(0);
           play.textContent = "Pause";
           play.setAttribute("aria-label", "Pause forecast history");
-          timer = window.setInterval(() => {{
-            const index = Number(slider.value);
-            if (index >= snapshots.length - 1) {{ stopPlayback(); return; }}
-            renderHistory(index + 1);
-          }}, 470);
+          const index = Number(slider.value);
+          schedulePlayback(index === lastIndex ? 0 : index + 1);
         }});
         renderHistory(snapshots.length - 1);
       }}
@@ -2419,7 +2479,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--site-url", help="Public site URL used for canonical and sharing metadata.")
     parser.add_argument("--source-url", help="Public source repository URL linked from the HTML footer.")
-    return parser.parse_args(argv)
+    parser.add_argument("--history-dir", type=Path, help="Write on-demand history files to a directory beside the HTML output.")
+    args = parser.parse_args(argv)
+    if args.history_dir is not None and not args.html:
+        parser.error("--history-dir requires --html")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2455,7 +2519,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     elif args.html:
-        print(render_html(items, generated_at, history, site_url=args.site_url, source_url=args.source_url))
+        try:
+            dashboard = render_html(
+                items, generated_at, history, site_url=args.site_url, source_url=args.source_url,
+                history_dir=args.history_dir,
+            )
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(dashboard)
     else:
         print(render_markdown(items, generated_at))
     return 0

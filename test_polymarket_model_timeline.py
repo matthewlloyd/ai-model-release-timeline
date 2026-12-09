@@ -166,6 +166,22 @@ class TimelineTests(unittest.TestCase):
         self.assertIn("Forecast as of Jul 1, 2027", payload[0]["cards_html"])
         self.assertIn("Forecast as of Jul 2, 2027", payload[1]["cards_html"])
 
+        with tempfile.TemporaryDirectory() as output_dir:
+            history_dir = Path(output_dir) / "history"
+            hosted = timeline.render_html(
+                [current], dt.datetime(2027, 7, 2, tzinfo=dt.UTC), snapshots, history_dir=history_dir
+            )
+            manifest = re.search(r'<script type="application/json" id="history-data">(.*?)</script>', hosted, re.S)
+            self.assertIsNotNone(manifest)
+            previous, latest = json.loads(manifest.group(1))
+            self.assertEqual(latest, {"date": "2027-07-02"})
+            self.assertTrue(previous["src"].startswith("./history/2027-07-01-"))
+            historical_file = Path(output_dir) / previous["src"]
+            self.assertEqual(list(history_dir.iterdir()), [historical_file])
+            self.assertEqual(json.loads(historical_file.read_text(encoding="utf-8")), payload[0])
+            self.assertNotIn("Forecast as of Jul 1, 2027", hosted)
+            self.assertIn("Forecast as of Jul 2, 2027", hosted)
+
     def test_html_output_is_standalone_and_escaped(self):
         item = timeline.TimelineItem(
             provider="OpenAI",

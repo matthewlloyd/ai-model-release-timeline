@@ -58,12 +58,17 @@ jobs:
           python polymarket_model_timeline.py \
             --html \
             --history-days 30 \
+            --history-dir _site/history \
             --state-file data/discovery-state.json \
             --site-url "${{ steps.public-url.outputs.url }}" \
             --source-url "${{ github.server_url }}/${{ github.repository }}" \
             > _site/index.html.tmp
           test -s _site/index.html.tmp
           grep -q '</html>' _site/index.html.tmp
+          if [[ $(wc -c < _site/index.html.tmp) -ge 2000000 ]]; then
+            echo 'The dashboard HTML exceeds Googlebot’s 2 MB fetch limit.' >&2
+            exit 1
+          fi
           mv _site/index.html.tmp _site/index.html
           cp public/robots.txt _site/robots.txt
           touch _site/.nojekyll
