@@ -87,6 +87,51 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(args.site_url, "https://example.com")
         self.assertEqual(args.source_url, "https://github.com/example/repo")
 
+    def test_price_history_follows_cursors_and_splits_at_fifteen_days(self):
+        item = {"outcomes": '["No", "Yes"]', "clobTokenIds": '["no", "yes"]'}
+        # The fall clock change makes these 15 Eastern dates span 361 hours.
+        start = int(dt.datetime(2026, 10, 25, 4, tzinfo=dt.UTC).timestamp())
+        split = start + 15 * 86_400
+        pages = [
+            {"data": [{"timestamp": start, "price": "0.4"}], "pagination": {"has_more": True, "next_cursor": "p2"}},
+            {"data": [{"timestamp": split, "price": 0.6}], "pagination": {"has_more": False}},
+            {"data": [{"timestamp": split, "price": 0.7}], "pagination": {"has_more": False}},
+        ]
+        with mock.patch.object(timeline, "get_json", side_effect=pages) as get:
+            result = timeline.fetch_daily_price_histories(
+                [{"markets": [item, item]}], dt.date(2026, 10, 25), dt.date(2026, 11, 8)
+            )
+        self.assertEqual(result, {"yes": [{"t": start, "p": 0.4}, {"t": split, "p": 0.7}]})
+        params = {"token_id": "yes", "start": start, "end": split, "bucket_seconds": 10_800}
+        url = "https://data-api.polymarket.com"
+        self.assertEqual(get.call_args_list, [
+            mock.call("/v2/prices-history", params, base_url=url),
+            mock.call("/v2/prices-history", {**params, "cursor": "p2"}, base_url=url),
+            mock.call("/v2/prices-history", {**params, "start": split, "end": split + 3600}, base_url=url),
+        ])
+
+    def test_v2_price_history_uses_yes_position_and_accepts_empty_data(self):
+        item = {"version": "v2", "outcomes": ["Yes", "No"], "positionIds": ["123", "456"]}
+        response = io.BytesIO(b'{"data":[],"pagination":{"has_more":false}}')
+        response.headers = {}
+        with mock.patch.object(timeline.urllib.request, "urlopen", return_value=response) as urlopen:
+            result = timeline.fetch_daily_price_histories(
+                [{"markets": [item]}], dt.date(2026, 11, 2), dt.date(2026, 11, 2)
+            )
+        self.assertEqual(result, {"123": []})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertTrue(request.full_url.startswith("https://data-api.polymarket.com/v2/prices-history?token_id=123&"))
+
+    def test_price_history_rejects_missing_cursor(self):
+        item = {"outcomes": ["Yes", "No"], "clobTokenIds": ["yes", "no"]}
+        page = {"data": [], "pagination": {"has_more": True}}
+        with mock.patch.object(timeline, "get_json", return_value=page):
+            with self.assertRaisesRegex(timeline.ApiError, "Invalid price history cursor"):
+                timeline.fetch_daily_price_histories(
+                    [{"markets": [item]}], dt.date(2026, 11, 2), dt.date(2026, 11, 2)
+                )
+
     def test_historical_event_uses_latest_daily_yes_price(self):
         market_data = market("Will GPT-7 be released by August 31, 2027?", "August 31", 0.9)
         market_data.update(

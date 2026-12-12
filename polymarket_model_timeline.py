@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 
 
 GAMMA_API = "https://gamma-api.polymarket.com"
-CLOB_API = "https://clob.polymarket.com"
+DATA_API = "https://data-api.polymarket.com"
 POLYMARKET_EVENT_URL = "https://polymarket.com/event/{}"
 USER_AGENT = "ai-model-release-timeline/1.0"
 SITE_TITLE = "AI Model Release Timeline — Prediction Market Forecasts"
@@ -258,9 +258,11 @@ def is_retryable_error(exc: BaseException) -> bool:
     return exc.code in {408, 425, 429} or 500 <= exc.code < 600
 
 
-def get_json(path: str, params: dict[str, Any] | None = None, retries: int = HTTP_RETRIES) -> Any:
+def get_json(
+    path: str, params: dict[str, Any] | None = None, retries: int = HTTP_RETRIES, *, base_url: str = GAMMA_API
+) -> Any:
     query = urllib.parse.urlencode(params or {}, doseq=True)
-    url = f"{GAMMA_API}{path}" + (f"?{query}" if query else "")
+    url = f"{base_url}{path}" + (f"?{query}" if query else "")
     request = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"},
@@ -275,25 +277,6 @@ def get_json(path: str, params: dict[str, Any] | None = None, retries: int = HTT
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, gzip.BadGzipFile, EOFError) as exc:
             if attempt + 1 == retries or not is_retryable_error(exc):
                 raise ApiError(f"GET {url} failed: {exc}") from exc
-            time.sleep(retry_delay_seconds(exc, attempt))
-    raise AssertionError("unreachable")
-
-
-def post_clob_json(path: str, body: dict[str, Any], retries: int = HTTP_RETRIES) -> Any:
-    url = f"{CLOB_API}{path}"
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"},
-        method="POST",
-    )
-    for attempt in range(retries):
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            if attempt + 1 == retries or not is_retryable_error(exc):
-                raise ApiError(f"POST {url} failed: {exc}") from exc
             time.sleep(retry_delay_seconds(exc, attempt))
     raise AssertionError("unreachable")
 
@@ -628,7 +611,8 @@ def parse_iso_datetime(value: Any) -> dt.datetime | None:
 def yes_token_id(market: dict[str, Any]) -> str | None:
     try:
         outcomes = [str(value).lower() for value in unpack_json_list(market.get("outcomes"))]
-        token_ids = [str(value) for value in unpack_json_list(market.get("clobTokenIds"))]
+        field = "positionIds" if market.get("version") == "v2" else "clobTokenIds"
+        token_ids = [str(value) for value in unpack_json_list(market.get(field))]
         return token_ids[outcomes.index("yes")]
     except (ValueError, IndexError, TypeError, json.JSONDecodeError):
         return None
@@ -649,42 +633,37 @@ def fetch_daily_price_histories(
         return {}
 
     et = ZoneInfo("America/New_York")
-    start_time = dt.datetime.combine(start, dt.time.min, et).astimezone(dt.UTC)
-    end_time = dt.datetime.combine(end, dt.time.max, et).astimezone(dt.UTC)
-    token_batches = [tokens[offset : offset + 20] for offset in range(0, len(tokens), 20)]
-    time_chunks: list[tuple[dt.datetime, dt.datetime]] = []
-    chunk_start = start_time
-    while chunk_start < end_time:
-        chunk_end = min(chunk_start + dt.timedelta(days=14), end_time)
-        time_chunks.append((chunk_start, chunk_end))
-        if chunk_end == end_time:
-            break
-        chunk_start = chunk_end
+    # Data API v2 uses half-open ranges of at most 15 days, measured in seconds.
+    start_ts = int(dt.datetime.combine(start, dt.time.min, et).timestamp())
+    end_ts = int(dt.datetime.combine(end + dt.timedelta(days=1), dt.time.min, et).timestamp())
+    window = 15 * 86_400
 
-    def fetch(request: tuple[list[str], dt.datetime, dt.datetime]) -> dict[str, Any]:
-        batch, period_start, period_end = request
-        return post_clob_json(
-            "/batch-prices-history",
-            {
-                "markets": batch,
-                "start_ts": int(period_start.timestamp()),
-                "end_ts": int(period_end.timestamp()),
-                "fidelity": 1440,
-            },
-        )
+    def fetch(token: str) -> tuple[str, list[dict[str, float]]]:
+        points: dict[int, dict[str, float]] = {}
+        for period_start in range(start_ts, end_ts, window):
+            params: dict[str, Any] = {
+                "token_id": token,
+                "start": period_start,
+                "end": min(period_start + window, end_ts),
+                # Three-hour observations are retained even for older history.
+                "bucket_seconds": 10_800,
+            }
+            while True:
+                page = get_json("/v2/prices-history", params, base_url=DATA_API)
+                for point in page["data"]:
+                    timestamp = int(point["timestamp"])
+                    points[timestamp] = {"t": timestamp, "p": float(point["price"])}
+                pagination = page["pagination"]
+                if not pagination["has_more"]:
+                    break
+                cursor = pagination.get("next_cursor")
+                if not cursor or cursor == params.get("cursor"):
+                    raise ApiError(f"Invalid price history cursor for token {token}")
+                params = {**params, "cursor": cursor}
+        return token, [points[timestamp] for timestamp in sorted(points)]
 
-    requests = [(batch, period_start, period_end) for batch in token_batches for period_start, period_end in time_chunks]
-    merged: dict[str, dict[int, dict[str, float]]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
-        for response in executor.map(fetch, requests):
-            for token, points in (response.get("history") or {}).items():
-                token_points = merged.setdefault(str(token), {})
-                for point in points or []:
-                    token_points[int(point["t"])] = point
-    histories = {
-        token: [points[timestamp] for timestamp in sorted(points)] for token, points in merged.items()
-    }
-    return histories
+        return dict(executor.map(fetch, tokens))
 
 
 def historical_price_at(
